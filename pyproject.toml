@@ -10,7 +10,7 @@ authors = [
     {name = "Karthick Jaganathan", email = "kjaganathan.sde@gmail.com"},
 ]
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 dependencies = [
