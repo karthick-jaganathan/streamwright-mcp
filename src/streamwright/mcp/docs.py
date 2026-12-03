@@ -31,7 +31,9 @@ import inspect
 import sys
 from pathlib import Path
 
-from streamwright.mcp.engines import EngineRegistry, source_engine
+from streamwright.core.service_configs import SERVE
+
+from streamwright.mcp.engines import EngineRegistry, discover_services, source_engine
 from streamwright.mcp.server import JOB_TOOL_DESCRIPTION, build_server
 
 START = "<!-- mcp-reference:start -->"
@@ -39,7 +41,7 @@ END = "<!-- mcp-reference:end -->"
 
 
 def render_reference() -> str:
-    server = build_server(EngineRegistry([source_engine()]))
+    server = build_server(EngineRegistry([source_engine()], services=discover_services([SERVE])))
     lines = ["#### Tools", ""]
     for tool in asyncio.run(server.list_tools()):
         lines += [f"##### `{tool.name}`", "", inspect.cleandoc(tool.description or ""), ""]
@@ -47,13 +49,17 @@ def render_reference() -> str:
               "One tool per installed job engine (for example `validate_duckdb_job`, `validate_spark_job`), generated "
               "from the engine registry.", "",
               inspect.cleandoc(JOB_TOOL_DESCRIPTION.format(kind="<Kind>", title="<engine title>")), "",
+              "##### `validate_<service>_config`", "",
+              "One tool per service config a plug-in adds (for example `validate_console_config`, with "
+              "streamwright-console installed), as `validate_serve_config` is serve.yaml's.", "",
               "#### Resources", ""]
     for resource in asyncio.run(server.list_resources()):
         lines.append(f"- `{resource.uri}`: {resource.description}")
     for template in asyncio.run(server.list_resource_templates()):
         lines.append(f"- `{template.uri_template}`: {template.description}")
     lines += ["- `streamwright://schema/<name>`, `streamwright://guide/<engine>` and "
-              "`streamwright://guide/<engine>/{section}`: the same for every installed job engine."]
+              "`streamwright://guide/<engine>/{section}`: the same for every installed job engine and plug-in "
+              "service config."]
     return "\n".join(lines) + "\n"
 
 

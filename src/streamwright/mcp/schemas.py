@@ -21,7 +21,7 @@ from typing import Any
 
 from streamwright.core.validation import schema as source_schema
 
-from streamwright.mcp.engines import EngineDescriptor, EngineError, EngineRegistry
+from streamwright.mcp.engines import EngineDescriptor, EngineError, EngineRegistry, ServiceDescriptor
 
 _LINE = 160   # the characters of a description an outline keeps (its first line)
 
@@ -31,17 +31,18 @@ def _sections(schema: dict[str, Any]) -> list[str]:
 
 
 def _index(registry: EngineRegistry) -> dict[str, Any]:
-    engines = []
-    for engine in registry:
-        schemas = {name: {"sections": _sections(build())} for name, build in engine.schemas.items()}
-        engines.append({"kind": engine.kind, "title": engine.title, "schemas": schemas})
+    def entry(described: EngineDescriptor | ServiceDescriptor) -> dict[str, Any]:
+        schemas = {name: {"sections": _sections(build())} for name, build in described.schemas.items()}
+        return {"kind": described.kind, "title": described.title, "schemas": schemas}
+
     return {
         "version": source_schema.VERSION,
         "supported_versions": list(source_schema.SUPPORTED_VERSIONS),
-        "engines": engines,
+        "engines": [entry(engine) for engine in registry],
+        "services": [entry(service) for service in registry.services],
         "unavailable": registry.problems,
-        "usage": "Call get_core_schema(kind=<engine or schema name>) for a schema, add section=<name> for one "
-                 "definition; get_engine_guide(kind) for the engine's guide.",
+        "usage": "Call get_core_schema(kind=<engine, service or schema name>) for a schema, add section=<name> for "
+                 "one definition; get_engine_guide(kind) for the engine's or service's guide.",
     }
 
 
@@ -68,7 +69,9 @@ def _children(schema: dict[str, Any], node: Any) -> dict[str, Any]:
 
 
 def _line(node: dict[str, Any]) -> str:
-    return (node.get("description") or "").strip().split("\n")[0][:_LINE]
+    """The first line of a description, cut at a word boundary (marked `…`) when longer than _LINE."""
+    line = (node.get("description") or "").strip().split("\n")[0]
+    return line if len(line) <= _LINE else line[:_LINE].rsplit(" ", 1)[0].rstrip(",;:") + "…"
 
 
 def _type(node: dict[str, Any]) -> Any:
@@ -85,7 +88,8 @@ def _outline(schema: dict[str, Any]) -> dict[str, Any]:
                                                        ("fields", list(_children(schema, node)))) if value}
                   for name, node in schema.get("properties", {}).items()}
     definitions = {name: _line(node) for name, node in schema.get("definitions", {}).items()}
-    return {"description": _line(schema), "properties": properties, "definitions": definitions,
+    return {"description": (schema.get("description") or "").strip(), "properties": properties,
+            "definitions": definitions,
             "usage": "add section=<definition> or a dotted path through properties (e.g. <property>.<field>) for "
                      "one part in full"}
 
@@ -114,7 +118,8 @@ def get_core_schema(registry: EngineRegistry, kind: str | None = None, section: 
         return _index(registry)
     found = registry.find_schema(kind)
     if found is None:
-        names = list(dict.fromkeys(name for engine in registry for name in (engine.kind, *engine.schemas)))
+        names = list(dict.fromkeys([*(name for engine in registry for name in (engine.kind, *engine.schemas)),
+                                    *(service.kind for service in registry.services)]))
         raise EngineError(f"Unknown kind '{kind}'; available: {', '.join(names)}.")
     engine, name = found
     schema = engine.schemas[name]()
@@ -124,14 +129,15 @@ def get_core_schema(registry: EngineRegistry, kind: str | None = None, section: 
     return {**result, **_section(schema, name, section)}
 
 
-def _guide_of(registry: EngineRegistry, kind: str) -> EngineDescriptor:
-    engine = registry.find(kind)
-    if engine is None:
-        raise EngineError(f"Unknown engine '{kind}'; installed engines: {', '.join(registry.kinds())}.")
-    return engine
+def _guide_of(registry: EngineRegistry, kind: str) -> EngineDescriptor | ServiceDescriptor:
+    found = registry.find(kind) or registry.find_service(kind)
+    if found is None:
+        names = [*registry.kinds(), *(service.kind for service in registry.services)]
+        raise EngineError(f"Unknown engine or service '{kind}'; available: {', '.join(names)}.")
+    return found
 
 
 def get_engine_guide(registry: EngineRegistry, kind: str, section: str | None = None) -> dict[str, Any]:
-    """An engine's guide: its section titles, or one section by title."""
+    """An engine's or service config's guide: its section titles, or one section by title."""
     engine = _guide_of(registry, kind)
     return {"kind": engine.kind, **engine.guide(section)}

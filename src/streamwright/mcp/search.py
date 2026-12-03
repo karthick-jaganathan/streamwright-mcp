@@ -56,17 +56,18 @@ def tokens(text: str) -> list[str]:
 
 @functools.lru_cache(maxsize=1)
 def _index(registry: EngineRegistry) -> tuple[_Unit, ...]:
-    """One unit per heading section of every engine and installed connector guide, and per CLI command."""
+    """One unit per heading section of every engine, service and installed connector guide, and per CLI command."""
     units = []
 
     def add(source: str, section: str, text: str, tool: str, args: dict[str, Any]) -> None:
         units.append(_Unit(source, section, text, Counter(tokens(text)), Counter(tokens(section)),
                            {"tool": tool, "args": args}))
 
-    for engine in registry:
-        for title in engine.guide(None)["sections"]:
-            add(f"engine:{engine.kind}", title, engine.guide(title)["text"], "get_engine_guide",
-                {"kind": engine.kind, "section": title})
+    for source, described in [*(("engine", engine) for engine in registry),
+                              *(("service", service) for service in registry.services)]:
+        for title in described.guide(None)["sections"]:
+            add(f"{source}:{described.kind}", title, described.guide(title)["text"], "get_engine_guide",
+                {"kind": described.kind, "section": title})
     for name in sorted(components.available()):
         for title, text in split_sections(connectors.guide_text(name) or "").items():
             add(f"connector:{name}", title, text, "get_connector_guide", {"name": name, "section": title})
