@@ -30,7 +30,8 @@ The server supports three transport modes via the `--transport` CLI flag:
 
 ### Security
 
-- **Workspace roots** (`--root DIR`, repeatable, or `STREAMWRIGHT_MCP_ROOTS`): every filesystem path a tool accepts (`source_dir`, `path`, `overlays`) must resolve (symlinks and `..` included) inside the allowed roots: `STREAMWRIGHT_MCP_ROOTS` (separated by `os.pathsep`), default the server's working directory. A source is checked file by file before it is read: its source folder (also when found from a `streams/` folder or stream file), its `source.yaml` and every stream file must resolve inside the roots too, so a symlinked stream file cannot lead outside them. URIs (`s3://`, `file://`, `http://`) are rejected. Inline `content` is limited to 5 MiB, and YAML errors report only line and column, never file content.
+- **Workspace roots** (`--root DIR`, repeatable, or `STREAMWRIGHT_MCP_ROOTS`): every filesystem path a tool accepts (`source_dir`, `path`, `overlays`) must resolve (symlinks and `..` included) inside the allowed roots: `STREAMWRIGHT_MCP_ROOTS` (separated by `os.pathsep`), default the server's working directory. A source is checked file by file before it is read: its source folder (also when found from a `streams/` folder or stream file), its `source.yaml` and every stream file must resolve inside the roots too, so a symlinked stream file cannot lead outside them. So is every other file validation reads: a job folder's `job.yaml`, each `macros:` file of a source or job (where the engine opens it: `link/../m.sql` is the folder's `m.sql`, wherever `link` leads), the files a serve.yaml or console.yaml includes and the job manifests a serve.yaml serves, with their macro files. URIs (`s3://`, `file://`, `http://`) are rejected. Inline `content` is limited to 5 MiB, and YAML errors report only line and column, never file content.
+- **Read-only tools**: every tool carries the MCP `readOnlyHint` annotation (it reads, never writes), so a host may let an assistant call it without asking each time.
 - **No secret values**: `validate_duckdb_job` takes no secrets; `{{ secrets.NAME }}` references are checked against `spec.secrets`.
 - **HTTP transports** are off unless `--allow-http` is passed. They bind `127.0.0.1` (`--host` to change), validate the `Host`/`Origin` headers (DNS-rebinding protection), and require `Authorization: Bearer <token>` matching `STREAMWRIGHT_MCP_TOKEN`; the server refuses to start without it. The token is a shared secret over plain HTTP: keep the server on loopback or behind a TLS-terminating proxy.
 
@@ -58,7 +59,8 @@ Args:
 The contract of a connector as the engines declare it: connection, authentication and secret keys,
 operations and query builders once, then under `engines` only what differs per engine (capabilities,
 transport, reach). Operations are summarised (kind, idempotent, max_chunk, actions, argument names and the
-required ones); `operation` returns one in full. If the connector is not installed: how to install it.
+required ones); `operation` returns one in full. A provider built into a job engine (DuckDBJob `duckdb`,
+`response`) comes back as `built_in`. If the connector is not installed: how to install it.
 
 Args:
     name: The connector name, as listed by list_connectors.
@@ -90,12 +92,13 @@ Args:
 
 ##### `get_core_schema`
 
-The StreamWright JSON schemas (draft 7). Without arguments: an index of the engines, their schemas and
-sections. With `kind`: an outline of that schema (top-level properties with type, description and fields;
-definitions with description). With `kind` and `section`: that part in full.
+The StreamWright JSON schemas (draft 7). Without arguments: an index of the engines and services (serve.yaml,
+console.yaml), their schemas and sections. With `kind`: an outline of that schema (top-level properties with
+type, description and fields; definitions with description). With `kind` and `section`: that part in full.
 
 Args:
-    kind: An engine kind or key, or a schema name from the index. An unknown kind is an error.
+    kind: An engine kind or key, a service (`serve`, `console`), or a schema name from the index. An unknown
+        kind is an error.
     section: A definition or top-level property, or a dotted path through properties such as
         `steps.sql` or `runtime.state`.
 
@@ -108,31 +111,40 @@ fail, wait or prune policy), the section "Lookups and accounts" (credentials loo
 database, a command, a Python function or AWS Secrets Manager; runtime.fan_out runs the job once per
 account), what a run does with a failed batch (runtime.state.failed_job_policy: abandon,
 the default, retry up to max_job_attempts, or block), retrying or abandoning it by hand, and applying the
-state tables' migrations (a run only checks them: `state migrate` first, or --apply-state-migrations).
+state tables' migrations (a run only checks them: `state migrate` first, or --apply-state-migrations). The
+services have their own: `serve` (serve.yaml, what a request may set, results and downloads, workers) and
+`console` (console.yaml, its users, clients, stores and credentials).
 
 Args:
-    kind: An engine kind or key from get_core_schema().
+    kind: An engine kind or key, or a service (`serve`, `console`), from get_core_schema().
     section: A section title (or part of it).
 
 ##### `validate_source_config`
 
 Validates a source (source.yaml and streams/*.yaml) with the same checks as `streamwright validate`: YAML
 structure, keys, credentials, references, installed connectors, SQL transforms and exports, with
-file:line diagnostics. A path that holds a job manifest is validated by that job's engine.
+file:line diagnostics. A job manifest is validated by that job's engine, a serve.yaml or console.yaml as
+validate_serve_config and validate_console_config do.
 
 Args:
-    source_dir: A source folder or file, inside the allowed workspace roots (STREAMWRIGHT_MCP_ROOTS, default:
-        the server's working directory).
+    source_dir: A source folder or file, or a serve.yaml or console.yaml, inside the allowed workspace roots
+        (STREAMWRIGHT_MCP_ROOTS, os.pathsep-separated; default: the server's working directory). Give either
+        source_dir or content.
     strict: If True, warnings fail the validation (except a connector that is not installed).
+    content: A source (one file, streams inline), a job manifest, a serve.yaml or a console.yaml as YAML
+        text (at most 5 MiB), for a file outside the roots or not yet written.
 
 ##### `inspect_stream_transform`
 
 Explains one stream as the source engine plans it: its requests, the steps with the tables they read and
-their columns, and the exports with their primary-key check.
+their columns, and the exports with their primary-key check. Nothing runs.
 
 Args:
-    source_dir: A source folder, inside the allowed workspace roots.
-    stream_name: The stream to inspect.
+    stream_name: The stream to inspect (any case).
+    source_dir: A source folder or file, inside the allowed workspace roots. Give either source_dir or
+        content.
+    content: A single-file source as YAML text (its streams inline under `streams:`; at most 5 MiB), for a
+        source outside the roots or not yet written.
 
 ##### `search_docs`
 
@@ -155,6 +167,21 @@ Args:
         state database, by --url), 'state list' or 'spark run'. Without it: the command list and the options
         every job command takes.
 
+##### `validate_serve_config`
+
+Validates a serve.yaml: the jobs `streamwright serve` runs over HTTP, who may call each and what a request may set.
+
+The checks of `streamwright validate`: its keys, its entries and how they fit together, and the files it names.
+Offline: no secret is looked up, no database opened.
+
+Args:
+    content: The serve.yaml as YAML text (at most 5 MiB), for a file outside the roots or not yet written. Give either
+        content or path. A text has no folder, so the files it names are not read: `files-not-read` warnings list
+        them (they do not fail `strict`).
+    path: The serve.yaml, or its folder, inside the allowed workspace roots (STREAMWRIGHT_MCP_ROOTS, default: the
+        server's working directory), as are the files it names.
+    strict: If True, warnings fail the validation (except files-not-read).
+
 ##### `validate_<engine>_job`
 
 One tool per installed job engine (for example `validate_duckdb_job`, `validate_spark_job`), generated from the engine registry.
@@ -176,13 +203,20 @@ Args:
     analyze: If True, include the execution plan, as `streamwright plan` prints it: the steps and outputs in run
         order with what each reads and feeds (nothing runs).
 
+##### `validate_<service>_config`
+
+One tool per service config a plug-in adds (for example `validate_console_config`, with streamwright-console installed), as `validate_serve_config` is serve.yaml's.
+
 #### Resources
 
 - `streamwright://schema/source`: JSON Schema (draft 7) of the source engine's `source` document.
 - `streamwright://schema/stream`: JSON Schema (draft 7) of the source engine's `stream` document.
 - `streamwright://guide/source`: The section titles of the source engine's guide.
+- `streamwright://schema/serve`: JSON Schema (draft 7) of serve.yaml.
+- `streamwright://guide/serve`: The section titles of the serve.yaml guide.
 - `streamwright://guide/source/{section}`: One section of the source engine's guide, found by title.
-- `streamwright://schema/<name>`, `streamwright://guide/<engine>` and `streamwright://guide/<engine>/{section}`: the same for every installed job engine.
+- `streamwright://guide/serve/{section}`: One section of the serve.yaml guide, found by title.
+- `streamwright://schema/<name>`, `streamwright://guide/<engine>` and `streamwright://guide/<engine>/{section}`: the same for every installed job engine and plug-in service config.
 
 <!-- mcp-reference:end -->
 

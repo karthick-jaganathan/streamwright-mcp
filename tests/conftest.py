@@ -16,6 +16,7 @@
 # **************************************************************************/
 
 import asyncio
+import importlib.util
 import os
 from pathlib import Path
 
@@ -25,6 +26,9 @@ from streamwright.mcp.server import server
 from streamwright.mcp.workspace import ROOTS_ENV
 
 FIXTURES = Path(__file__).parent / "fixtures"
+# console.yaml is streamwright-console's (a plug-in): its tests run when it is installed
+needs_console = pytest.mark.skipif(importlib.util.find_spec("streamwright.console") is None,
+                                   reason="streamwright-console is not installed")
 SAMPLE_SOURCE = str(FIXTURES / "sample_pipeline")
 
 

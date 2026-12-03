@@ -17,7 +17,10 @@
 
 import shutil
 
+import pytest
+import yaml
 from conftest import SAMPLE_SOURCE
+from streamwright.core.config.loader import read_source
 
 
 def test_stream_plan(call):
@@ -90,3 +93,21 @@ def test_a_non_mapping_source_does_not_crash(call, tmp_path):
     (tmp_path / "source.yaml").write_text("- just\n- a list\n", encoding="utf-8")
 
     assert call("inspect_stream_transform", source_dir=str(tmp_path / "source.yaml"), stream_name="x")["found"] is False
+
+
+def test_a_source_given_as_text_is_planned_as_its_folder(call):
+    text = yaml.safe_dump(read_source(SAMPLE_SOURCE))           # the folder, as one file with its streams inline
+    by_text = call("inspect_stream_transform", content=text, stream_name="orders")
+    assert by_text == call("inspect_stream_transform", source_dir=SAMPLE_SOURCE, stream_name="orders")
+
+
+@pytest.mark.parametrize(("arguments", "error"), [
+    ({}, "exactly one of 'source_dir' or 'content'"),
+    ({"source_dir": SAMPLE_SOURCE, "content": "kind: source\n"}, "exactly one of 'source_dir' or 'content'"),
+    ({"content": "kind: stream\nrequests: []\n"}, "a stream is read with its source"),
+    ({"content": "streams: [\n"}, "the source text is not valid YAML at line 2"),
+])
+def test_content_or_source_dir_is_required_and_read_as_a_source(call, arguments, error):
+    result = call("inspect_stream_transform", stream_name="orders", **arguments)
+    assert result["found"] is False and error in result["error"]
+

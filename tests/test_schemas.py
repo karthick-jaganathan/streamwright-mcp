@@ -19,6 +19,7 @@ import asyncio
 import json
 
 import pytest
+from conftest import needs_console
 from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 
 from streamwright.mcp.engines import discover_engines
@@ -86,6 +87,30 @@ def test_guide_errors(registry):
         get_engine_guide(registry, "nope")
     with pytest.raises(ResourceError, match="unknown guide section"):
         get_engine_guide(registry, "source", "no such section")
+
+
+@needs_console
+def test_serve_and_console_have_a_schema_and_a_guide(call):
+    services = {service["kind"]: service for service in call("get_core_schema")["services"]}
+    assert set(services) == {"serve", "console"} and "clients" in services["console"]["schemas"]["console"]["sections"]
+    state = call("get_core_schema", kind="console.yaml", section="clients.stores.state")["definition"]
+    assert set(state["properties"]) == {"url", "connection", "schema"}     # serve's block, not a job's runtime.state
+    assert "included_file" in call("get_core_schema", kind="serve")["outline"]["definitions"]
+    assert "What a request may set" in call("get_engine_guide", kind="serve")["sections"]
+    assert "principals" in call("get_engine_guide", kind="console", section="Users, clients and stores")["text"]
+
+
+@pytest.mark.parametrize("kind", [pytest.param("console", marks=needs_console), "serve", "duckdb", "source"])
+def test_an_outline_keeps_the_schema_description_and_cuts_lines_at_a_word(registry, kind):
+    found, name = registry.find_schema(kind)
+    schema = found.schemas[name]()
+    outline = get_core_schema(registry, kind)["outline"]
+    assert outline["description"] == schema["description"].strip()
+    for prop, entry in outline["properties"].items():
+        full = schema["properties"][prop].get("description", "").strip().split("\n")[0]
+        line = entry.get("description", "")
+        assert line == full or (line.endswith("…") and full.startswith(line[:-1]) and
+                                full[len(line) - 1:][:1] in " ,;:"), (prop, line)
 
 
 def test_the_duckdb_guide_explains_scopes_and_locks(registry):

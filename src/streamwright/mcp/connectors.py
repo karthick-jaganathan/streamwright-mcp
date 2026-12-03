@@ -168,16 +168,23 @@ def get_connector_contract(registry: EngineRegistry, name: str, engine: str | No
     """
     The contract of connector `name` as the engines declare it (nothing is connected): what all its engines share
     once, then under `engines` only what differs per engine, with operations summarised; with `operation`, that
-    operation in full. When it is not installed: how to install it.
+    operation in full. A provider built into a job engine (DuckDBJob's `duckdb` and `response`) is described by that
+    engine, as `built_in`. When it is not installed: how to install it.
     """
     if not is_valid_connector_name(name):
         raise EngineError("Invalid connector name: expected lowercase letters, digits and '_', starting with a "
                           "letter (max 63 characters).")
     wanted = _select_engines(registry, engine)[0].kind if engine else None
     contracts: dict[str, Any] = {}
+    built_in: list[str] = []
     for descriptor in registry:
         reach = {item["name"]: item.get("support", "native") for item in descriptor.connectors()}
         if name not in reach:
+            # not a connector package: the engine may still have it built in (it describes only what it has)
+            description = descriptor.describe_connector(name) if descriptor.kind != SOURCE_KIND else None
+            if description:
+                contracts[descriptor.kind] = description
+                built_in.append(descriptor.kind)
             continue
         if reach[name] == "call":                          # reachable through a source-adapter call step
             source = registry.find(SOURCE_KIND)
@@ -192,6 +199,12 @@ def get_connector_contract(registry: EngineRegistry, name: str, engine: str | No
         shared, differing = _split_shared(contracts)
         if operation is not None:
             return _lean_fields(_one_operation(name, [shared, *differing.values()], operation))
+        if built_in and len(built_in) == len(contracts):
+            engines = {kind: differing[kind] for kind in selected}
+            return _lean_fields({**shared, "name": name, "installed": True, "built_in": True, "engines": engines,
+                                 "message": f"'{name}' is built into {', '.join(built_in)}: no package to install. "
+                                            f"get_engine_guide('{built_in[0]}') and search_docs('{name}') explain "
+                                            "it."})
         guide = guide_text(name)
         sections = {"guide_sections": paged_guide(guide)(None)["sections"]} if guide else {}
         engines = {kind: _with_compact_operations(differing[kind]) for kind in selected}
@@ -228,8 +241,8 @@ def get_connector_guide(name: str, section: str | None = None) -> dict[str, Any]
         raise EngineError("Invalid connector name: expected lowercase letters, digits and '_', starting with a "
                           "letter (max 63 characters).")
     if name not in components.available():
-        raise EngineError(f"Connector '{name}' is not installed; get_connector_contract('{name}') says how to "
-                          "install it.")
+        raise EngineError(f"'{name}' is not an installed connector; get_connector_contract('{name}') says whether a "
+                          "job engine has it built in (its guide is then the engine's) or how to install it.")
     text = guide_text(name)
     if not text:
         raise EngineError(f"Connector '{name}' ships no guide; get_connector_contract('{name}') has its contract.")

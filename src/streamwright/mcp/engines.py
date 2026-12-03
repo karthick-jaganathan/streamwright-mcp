@@ -33,6 +33,7 @@ from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 from streamwright.core.jobs.engine import JobEngine, engine_name, load_job_engine
 from streamwright.core.runtime import components, plugins
 from streamwright.core.runtime.definitions import engine_connectors
+from streamwright.core.service_configs import service_config_of, service_configs
 from streamwright.core.validation import Issue
 from streamwright.core.validation import schema as source_schema
 from streamwright.core.validation.engine import check_components, is_valid, validate_source, validate_text
@@ -65,12 +66,28 @@ class EngineDescriptor:
         return engine_connectors(self.key)
 
 
-class EngineRegistry:
-    """The descriptors of the installed engines, by kind, and the engines that could not be loaded."""
+@dataclass(frozen=True)
+class ServiceDescriptor:
+    """The file of a long-running command (serve.yaml, console.yaml) as tools need it: schema, guide and checks."""
 
-    def __init__(self, engines: list[EngineDescriptor], problems: dict[str, str] | None = None):
+    kind: str                                             # the command: serve, console
+    file: str                                             # serve.yaml
+    title: str
+    schemas: Mapping[str, Callable[[], dict[str, Any]]]
+    guide: Callable[[str | None], dict[str, Any]]
+    validate: Callable[..., list[Issue]]                  # (path=None, *, text=None)
+    file_in: Callable[[str], str | None]                  # a path -> the file it names (a folder: its serve.yaml)
+
+
+class EngineRegistry:
+    """The descriptors of the installed engines, by kind, the engines that could not be loaded, and the service
+    configs."""
+
+    def __init__(self, engines: list[EngineDescriptor], problems: dict[str, str] | None = None,
+                 services: list[ServiceDescriptor] | None = None):
         self._engines = {engine.kind: engine for engine in engines}
         self.problems = dict(problems or {})
+        self.services = list(services or [])
 
     def __iter__(self) -> Iterator[EngineDescriptor]:
         return iter(self._engines.values())
@@ -92,15 +109,27 @@ class EngineRegistry:
                 return engine
         return None
 
-    def find_schema(self, name: str) -> tuple[EngineDescriptor, str] | None:
-        """The engine and schema name for `name`: an engine, or a schema such as `stream`."""
+    def find_schema(self, name: str) -> tuple[EngineDescriptor | ServiceDescriptor, str] | None:
+        """The engine (or service config) and schema name for `name`: an engine, a schema such as `stream`, or a
+        service config such as `console`."""
         wanted = (name or "").strip().lower()
         for engine in self:
             if wanted in (engine.kind.lower(), engine.key):
                 return engine, next(iter(engine.schemas))
             if wanted in engine.schemas:
                 return engine, wanted
-        return None
+        service = self.find_service(name)
+        return (service, service.kind) if service else None
+
+    def find_service(self, name: str) -> ServiceDescriptor | None:
+        """The service config named by its command (`console`) or file (`console.yaml`), ignoring case."""
+        wanted = (name or "").strip().lower()
+        return next((service for service in self.services if wanted in (service.kind, service.file)), None)
+
+    def service_of(self, data: Any) -> ServiceDescriptor | None:
+        """The service config a YAML document declares with its `kind:` (serve, console), or None."""
+        found = service_config_of(data) if self.services else None
+        return self.find_service(found.name) if found else None
 
 
 def split_sections(text: str) -> dict[str, str]:
@@ -202,8 +231,18 @@ def job_engine(engine: JobEngine) -> EngineDescriptor:
     )
 
 
+def discover_services(configs=None) -> list[ServiceDescriptor]:
+    """serve.yaml, and the files of installed plug-ins (streamwright-console's console.yaml), as core describes and
+    checks them (`configs`: core's ServiceConfigs to describe, default all)."""
+    return [ServiceDescriptor(kind=config.name, file=config.file, title=config.title,
+                              schemas={config.name: config.json_schema}, guide=paged_guide(config.guide()),
+                              validate=config.validate, file_in=config.file_in)
+            for config in (service_configs() if configs is None else configs)]
+
+
 def discover_engines(entry_points=None) -> EngineRegistry:
-    """The `source` engine and one engine per installed job kind (a kind that cannot be loaded is a problem)."""
+    """The `source` engine and one engine per installed job kind (a kind that cannot be loaded is a problem), and
+    the service configs."""
     engines, problems = [source_engine()], {}
     for entry in plugins.discover(plugins.JOB_KINDS, entry_points=entry_points):
         kind = entry["name"]
@@ -211,4 +250,4 @@ def discover_engines(entry_points=None) -> EngineRegistry:
             engines.append(job_engine(load_job_engine(kind, entry_points=entry_points)))
         except plugins.PluginError as exc:
             problems[kind] = str(exc)
-    return EngineRegistry(engines, problems)
+    return EngineRegistry(engines, problems, discover_services())

@@ -98,6 +98,11 @@ def test_tools_and_resources_are_generated_from_the_registry(fake_engine):
     assert result["valid"] is True and result["subject"]["name"] == "x"
 
 
+def test_every_tool_is_marked_read_only():
+    tools = asyncio.run(build_server(discover_engines()).list_tools())
+    assert tools and [tool.name for tool in tools if not (tool.annotations and tool.annotations.read_only_hint)] == []
+
+
 def test_job_reports_become_the_common_report(tmp_path):
     engine = job_engine(FakeEngine())
 

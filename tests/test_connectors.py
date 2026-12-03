@@ -51,8 +51,9 @@ CATALOG = MappingProxyType({
 
 def fake_engine(describe=None):
     base = source_engine()
+    known = {"alpha", "gamma", "builtin"}             # an engine describes only what it has: none for other names
     return EngineDescriptor(kind="FakeJob", key="fake", title="fake", schemas={}, guide=None, validate=base.validate,
-                            describe_connector=describe or (lambda name: {"name": name}))
+                            describe_connector=describe or (lambda name: {"name": name} if name in known else None))
 
 
 @pytest.fixture
@@ -100,6 +101,24 @@ def test_contract_for_an_engine_without_an_adapter(registry):
 
     assert contract["installed"] is True and contract["engines"] == {}
     assert "supports: FakeJob" in contract["message"]
+
+
+def test_a_provider_built_into_an_engine_is_described_not_installed(registry):
+    with patch("streamwright.core.catalog.connectors") as fetch:
+        contract = get_connector_contract(registry, "builtin")
+
+    assert contract["built_in"] is True and contract["installed"] is True and "install_command" not in contract
+    assert "built into FakeJob" in contract["message"]
+    fetch.assert_not_called()                        # no hub lookup for what the engine has
+
+
+def test_duckdb_jobs_describe_their_response_and_duckdb_providers():
+    registry = discover_engines()
+    if registry.get("DuckDBJob") is None:
+        pytest.skip("the DuckDBJob engine is not installed")
+    for name in ("response", "duckdb"):
+        contract = get_connector_contract(registry, name, engine="DuckDBJob")
+        assert contract["built_in"] is True and "install_command" not in contract
 
 
 def test_contract_for_a_missing_connector_uses_the_catalog(registry):
@@ -162,7 +181,7 @@ def test_a_guide_section_includes_its_subsections():
 
 
 def test_a_guide_needs_an_installed_connector():
-    with pytest.raises(EngineError, match="not installed"):
+    with pytest.raises(EngineError, match=r"not an installed connector.*built in.*install"):
         get_connector_guide("no_such_connector")
 
 

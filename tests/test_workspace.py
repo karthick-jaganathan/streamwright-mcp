@@ -156,3 +156,86 @@ def test_a_streams_root_does_not_reach_its_parents_source_yaml(call, monkeypatch
     for result in (call("validate_source_config", source_dir=str(source / "streams")),
                    call("inspect_stream_transform", source_dir=str(source / "streams"), stream_name="orders")):
         assert "which resolves outside the allowed workspace roots" in repr(result)
+
+
+def test_a_macro_file_outside_the_roots_is_refused(call, job_tools, tmp_path, outside_credentials):
+    source = _source_folder(tmp_path / "src")
+    (source / "source.yaml").write_text("name: s\nmacros: [%s]\n" % outside_credentials, encoding="utf-8")
+    (source / "streams" / "orders.yaml").write_text("name: orders\n", encoding="utf-8")
+    job = tmp_path / "job.yaml"
+    job.write_text(JOB + "macros: [%s]\n" % os.path.relpath(outside_credentials, tmp_path), encoding="utf-8")
+    results = [call("validate_source_config", source_dir=str(source)),
+               call("inspect_stream_transform", source_dir=str(source), stream_name="orders"),
+               call("validate_source_config", source_dir=str(job))]
+    results += [call(tool, path=str(job)) for tool in job_tools]
+    for result in results:
+        assert "it lists the macro file" in repr(result) and "outside the allowed workspace roots" in repr(result)
+        assert "TOPSECRETVALUE" not in repr(result)
+
+
+@pytest.mark.parametrize(("target", "manifest"), [("jobs", "jobs/job.yaml"),          # a folder holding job.yaml
+                                                  ("src/streams/orders.yaml", "src/streams/orders.yaml"),
+                                                  ("src", "src/job.yaml")])           # detect_kind reads it first
+def test_source_config_confines_the_macros_of_a_job_its_kind_names(call, tmp_path, outside_credentials, target,
+                                                                   manifest):
+    _source_folder(tmp_path / "src")
+    (tmp_path / "jobs").mkdir()
+    manifest = tmp_path / manifest
+    manifest.write_text(JOB + "macros: [%s]\n" % os.path.relpath(outside_credentials, manifest.parent),
+                        encoding="utf-8")
+
+    result = call("validate_source_config", source_dir=str(tmp_path / target))
+
+    assert [e["code"] for e in result["errors"]] == ["path-not-allowed"]
+    assert "it lists the macro file" in result["errors"][0]["message"]
+    assert "TOPSECRETVALUE" not in repr(result)
+
+
+def test_a_job_folder_whose_job_yaml_leads_outside_the_roots_is_refused(call, job_tools, tmp_path,
+                                                                        outside_credentials):
+    outside_job = outside_credentials.parent / "job.yaml"
+    outside_job.write_text(JOB + "TOPSECRETVALUE: 1\n", encoding="utf-8")
+    (tmp_path / "jobs").mkdir()
+    (tmp_path / "jobs" / "job.yaml").symlink_to(outside_job)
+
+    results = [call("validate_source_config", source_dir=str(tmp_path / "jobs"))]
+    results += [call(tool, path=str(tmp_path / "jobs")) for tool in job_tools]
+    for result in results:
+        assert "job.yaml, which resolves outside the allowed workspace roots" in repr(result)
+        assert "TOPSECRETVALUE" not in repr(result)
+
+
+def test_a_macro_file_is_confined_where_core_opens_it(call, job_tools, tmp_path, outside_credentials):
+    source = _source_folder(tmp_path / "src")
+    (tmp_path / "deep" / "dir").mkdir(parents=True)
+    (source / "link").symlink_to(tmp_path / "deep" / "dir")
+    (source / "m.sql").symlink_to(outside_credentials)          # link/../m.sql opens src/m.sql, not deep/m.sql
+    (source / "source.yaml").write_text("name: s\nmacros: [link/../m.sql]\n", encoding="utf-8")
+    (source / "streams" / "orders.yaml").write_text("name: orders\n", encoding="utf-8")
+    job = tmp_path / "job.yaml"
+    job.write_text(JOB + "macros: [src/link/../m.sql]\n", encoding="utf-8")
+    results = [call("validate_source_config", source_dir=str(source)),
+               call("inspect_stream_transform", source_dir=str(source), stream_name="orders")]
+    results += [call(tool, path=str(job)) for tool in job_tools]
+    for result in results:
+        assert "it lists the macro file %s" % (source / "m.sql") in repr(result)
+        assert "TOPSECRETVALUE" not in repr(result)
+
+
+def test_a_macro_path_through_a_link_leading_outside_is_not_refused(call, tmp_path, outside_credentials):
+    (tmp_path / "out").symlink_to(outside_credentials.parent)
+    (tmp_path / "m.sql").write_text("CREATE MACRO plus_one(x) AS x + 1;\n", encoding="utf-8")
+    job = tmp_path / "job.yaml"
+    job.write_text(JOB + "macros: [out/../m.sql]\n", encoding="utf-8")       # opens tmp_path/m.sql
+
+    result = call("validate_duckdb_job", path=str(job))
+
+    assert "path-not-allowed" not in [e["code"] for e in result["errors"]]
+
+
+def test_a_source_given_as_content_reads_no_macro_file(call, outside_credentials):
+    content = "kind: source\nname: s\nmacros: [%s]\nstreams: []\n" % outside_credentials
+    result = call("inspect_stream_transform", content=content, stream_name="orders")
+    assert result == {"found": False, "error": "A source given as 'content' has no folder to read its macro files "
+                                               "from: give 'source_dir'."}
+    assert "TOPSECRETVALUE" not in repr(call("validate_source_config", content=content))

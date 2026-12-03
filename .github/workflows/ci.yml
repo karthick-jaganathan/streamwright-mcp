@@ -35,7 +35,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.12", "3.13"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -48,7 +48,7 @@ jobs:
           python -m pip install --upgrade pip
           # core and the connector definitions the protocol tests read (postgres, mongodb) come from the core
           # release tag, so CI passes before that release reaches PyPI
-          core="git+https://github.com/karthick-jaganathan/streamwright.git@v0.2.0"
+          core="git+https://github.com/karthick-jaganathan/streamwright.git@v0.3.0"
           pip install "streamwright @ $core#subdirectory=core"
           for c in postgres mongodb; do
             pip install --no-deps "$core#subdirectory=connectors/readers/$c"

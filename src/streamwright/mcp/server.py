@@ -28,15 +28,17 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
+from mcp.types import ToolAnnotations
 
 from streamwright.mcp import cli_reference, connectors, inspection, schemas, search, validation
-from streamwright.mcp.engines import EngineDescriptor, EngineRegistry, discover_engines
+from streamwright.mcp.engines import EngineDescriptor, EngineRegistry, ServiceDescriptor, discover_engines
 
 SERVER_NAME = "streamwright-mcp"
 
 # A Mapping (not a dict) return type keeps MCP's `{"result": ...}` envelope of the tools' structured output.
 ToolResult = Mapping[str, Any]
 
+READ_ONLY = ToolAnnotations(read_only_hint=True)
 MAX_RESULT_CHARS = 20_000   # the JSON size of a tool result above which it is shortened
 TRUNCATED_HINT = ("The result was shortened to fit {limit} characters. Narrow the request: get_connector_contract "
                   "with `operation`, get_core_schema or a guide with `section`, or search_docs(query).")
@@ -57,6 +59,19 @@ Args:
     strict: If True, warnings fail the validation.
     analyze: If True, include the execution plan, as `streamwright plan` prints it: the steps and outputs in run
         order with what each reads and feeds (nothing runs)."""
+
+SERVICE_TOOL_DESCRIPTION = """Validates a {title}.
+
+The checks of `streamwright validate`: its keys, its entries and how they fit together, and the files it names.
+Offline: no secret is looked up, no database opened.
+
+Args:
+    content: The {file} as YAML text (at most 5 MiB), for a file outside the roots or not yet written. Give either
+        content or path. A text has no folder, so the files it names are not read: `files-not-read` warnings list
+        them (they do not fail `strict`).
+    path: The {file}, or its folder, inside the allowed workspace roots (STREAMWRIGHT_MCP_ROOTS, default: the
+        server's working directory), as are the files it names.
+    strict: If True, warnings fail the validation (except files-not-read)."""
 
 
 def _size(value: Any) -> int:
@@ -90,16 +105,17 @@ def cap_result(result: Any, limit: int = MAX_RESULT_CHARS) -> Any:
 
 
 def _add_tool(server: MCPServer, fn: Callable[..., Any], **options: Any) -> Callable[..., Any]:
-    """Registers `fn` as a tool whose results go through cap_result (signature and docstring kept)."""
+    """Registers `fn` as a read-only tool (readOnlyHint: every tool only reads, so a host may allow it without asking)
+    whose results go through cap_result (signature and docstring kept)."""
     @functools.wraps(fn)
     def capped(*args: Any, **kwargs: Any) -> Any:
         return cap_result(fn(*args, **kwargs))
 
-    server.add_tool(capped, **options)
+    server.add_tool(capped, annotations=READ_ONLY, **options)
     return fn
 
 
-def _register_job_tool(server: MCPServer, engine: EngineDescriptor) -> None:
+def _register_job_tool(server: MCPServer, registry: EngineRegistry, engine: EngineDescriptor) -> None:
     def validate(
         content: str | None = None,
         path: str | None = None,
@@ -109,8 +125,8 @@ def _register_job_tool(server: MCPServer, engine: EngineDescriptor) -> None:
         strict: bool = False,
         analyze: bool = False,
     ) -> ToolResult:
-        return validation.validate_job(engine, content, path, config=config, overlays=overlays, strict=strict,
-                                       analyze=analyze)
+        return validation.validate_job(registry, engine, content, path, config=config, overlays=overlays,
+                                       strict=strict, analyze=analyze)
 
     name = f"validate_{engine.key}_job"
     validate.__name__ = name
@@ -118,26 +134,36 @@ def _register_job_tool(server: MCPServer, engine: EngineDescriptor) -> None:
               description=JOB_TOOL_DESCRIPTION.format(kind=engine.kind, title=engine.title))
 
 
-def _register_schema_resource(server: MCPServer, engine: EngineDescriptor, name: str) -> None:
+def _register_service_tool(server: MCPServer, registry: EngineRegistry, service: ServiceDescriptor) -> None:
+    def validate(content: str | None = None, path: str | None = None, strict: bool = False) -> ToolResult:
+        return validation.validate_service_config(registry, service, content, path, strict)
+
+    name = f"validate_{service.kind}_config"
+    validate.__name__ = name
+    _add_tool(server, validate, name=name,
+              description=SERVICE_TOOL_DESCRIPTION.format(file=service.file, title=service.title))
+
+
+def _register_schema_resource(server: MCPServer, name: str, build: Callable[[], Any], document: str) -> None:
     def read() -> str:
-        return json.dumps(engine.schemas[name](), indent=2)
+        return json.dumps(build(), indent=2)
 
     server.resource(f"streamwright://schema/{name}", name=f"{name}_schema", mime_type="application/json",
-                    description=f"JSON Schema (draft 7) of the {engine.kind} engine's `{name}` document.")(read)
+                    description=f"JSON Schema (draft 7) of {document}.")(read)
 
 
-def _register_guide_resources(server: MCPServer, engine: EngineDescriptor) -> None:
+def _register_guide_resources(server: MCPServer, key: str, guide: Callable[[str | None], Any], whose: str) -> None:
     def index() -> str:
-        return json.dumps(engine.guide(None), indent=2)
+        return json.dumps(guide(None), indent=2)
 
     def read_section(section: str) -> str:
-        return json.dumps(engine.guide(section), indent=2)
+        return json.dumps(guide(section), indent=2)
 
-    server.resource(f"streamwright://guide/{engine.key}", name=f"{engine.key}_guide", mime_type="application/json",
-                    description=f"The section titles of the {engine.kind} engine's guide.")(index)
-    server.resource(f"streamwright://guide/{engine.key}/{{section}}", name=f"{engine.key}_guide_section",
-                    mime_type="application/json",
-                    description=f"One section of the {engine.kind} engine's guide, found by title.")(read_section)
+    server.resource(f"streamwright://guide/{key}", name=f"{key}_guide", mime_type="application/json",
+                    description=f"The section titles of {whose} guide.")(index)
+    server.resource(f"streamwright://guide/{key}/{{section}}", name=f"{key}_guide_section",
+                    mime_type="application/json", description=f"One section of {whose} guide, found by title.")(
+                        read_section)
 
 
 def build_server(registry: EngineRegistry) -> MCPServer:
@@ -162,7 +188,8 @@ def build_server(registry: EngineRegistry) -> MCPServer:
         The contract of a connector as the engines declare it: connection, authentication and secret keys,
         operations and query builders once, then under `engines` only what differs per engine (capabilities,
         transport, reach). Operations are summarised (kind, idempotent, max_chunk, actions, argument names and the
-        required ones); `operation` returns one in full. If the connector is not installed: how to install it.
+        required ones); `operation` returns one in full. A provider built into a job engine (DuckDBJob `duckdb`,
+        `response`) comes back as `built_in`. If the connector is not installed: how to install it.
 
         Args:
             name: The connector name, as listed by list_connectors.
@@ -203,12 +230,13 @@ def build_server(registry: EngineRegistry) -> MCPServer:
     @tool
     def get_core_schema(kind: str | None = None, section: str | None = None) -> ToolResult:
         """
-        The StreamWright JSON schemas (draft 7). Without arguments: an index of the engines, their schemas and
-        sections. With `kind`: an outline of that schema (top-level properties with type, description and fields;
-        definitions with description). With `kind` and `section`: that part in full.
+        The StreamWright JSON schemas (draft 7). Without arguments: an index of the engines and services (serve.yaml,
+        console.yaml), their schemas and sections. With `kind`: an outline of that schema (top-level properties with
+        type, description and fields; definitions with description). With `kind` and `section`: that part in full.
 
         Args:
-            kind: An engine kind or key, or a schema name from the index. An unknown kind is an error.
+            kind: An engine kind or key, a service (`serve`, `console`), or a schema name from the index. An unknown
+                kind is an error.
             section: A definition or top-level property, or a dotted path through properties such as
                 `steps.sql` or `runtime.state`.
         """
@@ -224,39 +252,50 @@ def build_server(registry: EngineRegistry) -> MCPServer:
         database, a command, a Python function or AWS Secrets Manager; runtime.fan_out runs the job once per
         account), what a run does with a failed batch (runtime.state.failed_job_policy: abandon,
         the default, retry up to max_job_attempts, or block), retrying or abandoning it by hand, and applying the
-        state tables' migrations (a run only checks them: `state migrate` first, or --apply-state-migrations).
+        state tables' migrations (a run only checks them: `state migrate` first, or --apply-state-migrations). The
+        services have their own: `serve` (serve.yaml, what a request may set, results and downloads, workers) and
+        `console` (console.yaml, its users, clients, stores and credentials).
 
         Args:
-            kind: An engine kind or key from get_core_schema().
+            kind: An engine kind or key, or a service (`serve`, `console`), from get_core_schema().
             section: A section title (or part of it).
         """
         return schemas.get_engine_guide(registry, kind, section)
 
     @tool
-    def validate_source_config(source_dir: str, strict: bool = False) -> ToolResult:
+    def validate_source_config(source_dir: str | None = None, strict: bool = False,
+                               content: str | None = None) -> ToolResult:
         """
         Validates a source (source.yaml and streams/*.yaml) with the same checks as `streamwright validate`: YAML
         structure, keys, credentials, references, installed connectors, SQL transforms and exports, with
-        file:line diagnostics. A path that holds a job manifest is validated by that job's engine.
+        file:line diagnostics. A job manifest is validated by that job's engine, a serve.yaml or console.yaml as
+        validate_serve_config and validate_console_config do.
 
         Args:
-            source_dir: A source folder or file, inside the allowed workspace roots (STREAMWRIGHT_MCP_ROOTS, default:
-                the server's working directory).
+            source_dir: A source folder or file, or a serve.yaml or console.yaml, inside the allowed workspace roots
+                (STREAMWRIGHT_MCP_ROOTS, os.pathsep-separated; default: the server's working directory). Give either
+                source_dir or content.
             strict: If True, warnings fail the validation (except a connector that is not installed).
+            content: A source (one file, streams inline), a job manifest, a serve.yaml or a console.yaml as YAML
+                text (at most 5 MiB), for a file outside the roots or not yet written.
         """
-        return validation.validate_source_config(registry, source_dir, strict)
+        return validation.validate_source_config(registry, source_dir, strict, content)
 
     @tool
-    def inspect_stream_transform(source_dir: str, stream_name: str) -> ToolResult:
+    def inspect_stream_transform(stream_name: str, source_dir: str | None = None,
+                                 content: str | None = None) -> ToolResult:
         """
         Explains one stream as the source engine plans it: its requests, the steps with the tables they read and
-        their columns, and the exports with their primary-key check.
+        their columns, and the exports with their primary-key check. Nothing runs.
 
         Args:
-            source_dir: A source folder, inside the allowed workspace roots.
-            stream_name: The stream to inspect.
+            stream_name: The stream to inspect (any case).
+            source_dir: A source folder or file, inside the allowed workspace roots. Give either source_dir or
+                content.
+            content: A single-file source as YAML text (its streams inline under `streams:`; at most 5 MiB), for a
+                source outside the roots or not yet written.
         """
-        return inspection.inspect_stream_transform(source_dir, stream_name)
+        return inspection.inspect_stream_transform(stream_name, source_dir, content)
 
     @tool
     def search_docs(query: str) -> ToolResult:
@@ -285,13 +324,24 @@ def build_server(registry: EngineRegistry) -> MCPServer:
         """
         return cli_reference.get_cli_reference(command)
 
+    _register_from_registry(server, registry)
+    return server
+
+
+def _register_from_registry(server: MCPServer, registry: EngineRegistry) -> None:
+    """A validate tool per job engine and service config, and the schema and guide resources of each."""
     for engine in registry.job_engines():
-        _register_job_tool(server, engine)
+        _register_job_tool(server, registry, engine)
+    for service in registry.services:
+        _register_service_tool(server, registry, service)
     for engine in registry:
         for name in engine.schemas:
-            _register_schema_resource(server, engine, name)
-        _register_guide_resources(server, engine)
-    return server
+            _register_schema_resource(server, name, engine.schemas[name],
+                                      f"the {engine.kind} engine's `{name}` document")
+        _register_guide_resources(server, engine.key, engine.guide, f"the {engine.kind} engine's")
+    for service in registry.services:
+        _register_schema_resource(server, service.kind, service.schemas[service.kind], service.file)
+        _register_guide_resources(server, service.kind, service.guide, f"the {service.file}")
 
 
 server = build_server(discover_engines())
